@@ -1,3 +1,4 @@
+
 """Unit tests for the Qdrant-backed code retrieval formatter."""
 
 from types import SimpleNamespace
