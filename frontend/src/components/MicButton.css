@@ -1,0 +1,106 @@
+.mic-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--text-h);
+  cursor: pointer;
+  position: relative;
+  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  outline: none;
+  padding: 0;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.05);
+}
+
+.mic-button:hover:not(:disabled) {
+  transform: scale(1.05);
+  border-color: var(--accent-border);
+  box-shadow: 0 0 12px var(--accent-bg);
+  background: var(--bg);
+}
+
+.mic-button:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mic-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mic-button.listening {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 15px var(--accent-bg);
+}
+
+.mic-icon {
+  font-size: 20px;
+  z-index: 2;
+  transition: transform 0.2s ease;
+}
+
+.mic-button.listening .mic-icon {
+  transform: scale(1.1);
+  animation: breathing 2s infinite ease-in-out;
+}
+
+/* Pulsing outer rings for active listening */
+.pulse-ring-glow {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  right: -2px;
+  bottom: -2px;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  opacity: 0;
+  z-index: 1;
+  pointer-events: none;
+  animation: pulse-ring 1.8s infinite cubic-bezier(0.215, 0.61, 0.355, 1);
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.8;
+  }
+  50% {
+    opacity: 0.4;
+  }
+  100% {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+
+@keyframes breathing {
+  0%, 100% {
+    transform: scale(1.1);
+  }
+  50% {
+    transform: scale(0.95);
+  }
+}
+
+@media (max-width: 480px) {
+  .mic-button {
+    width: 40px;
+    height: 40px;
+  }
+  .mic-icon {
+    font-size: 18px;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .mic-button {
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+  }
+}

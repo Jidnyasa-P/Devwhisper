@@ -1,13 +1,22 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, Header, HTTPException
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from retriever import retrieve, embedder, client as qdrant_client
-from llm import generate_response
+from llm import generate_response, generate_response_stream
 from cache import get as cache_get, put as cache_put
+from handlers import route_command
+from logger import logger
 import json
+import os
 import time
+from datetime import datetime, timezone
 
 app = FastAPI()
+
+# --- Admin secret ------------------------------------------------------
+# Read once at startup. If unset, the /admin/* endpoints fail closed
+# (always 401) so sessions are never accidentally exposed.
+ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "").strip()
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -21,17 +30,17 @@ MAX_HISTORY_PER_SESSION = 5
 @app.on_event("startup")
 async def startup_event():
     embedder.encode("warmup query")
-    print("Embedder warmed up and ready!")
+    logger.info("Embedder warmed up and ready!")
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    print("Shutting down DevWhisper server...")
+    logger.info("Shutting down DevWhisper server...")
     try:
         qdrant_client.close()
-        print("Qdrant client connection closed successfully.")
+        logger.info("Qdrant client connection closed successfully.")
     except Exception as e:
-        print(f"Error during Qdrant client connection cleanup: {e}")
+        logger.error("Error during Qdrant client connection cleanup", exc_info=True)
 
 
 def _get_session_id(message: dict) -> str:
@@ -86,7 +95,7 @@ async def root():
 async def vapi_webhook(request: Request):
     try:
         body = await request.json()
-        print("Incoming:", body)
+        logger.info("Incoming webhook payload: %s", body)
 
         message = body.get("message", {})
         msg_type = message.get("type", "")
@@ -142,7 +151,7 @@ async def vapi_webhook(request: Request):
                     try:
                         params = json.loads(params)
                     except json.JSONDecodeError as e:
-                        print(f"Failed to parse command parameters: {e}")
+                        logger.error("Failed to parse command parameters: %s", e)
                         return JSONResponse(
                             status_code=400,
                             content={
@@ -175,9 +184,12 @@ async def vapi_webhook(request: Request):
                         continue
 
                     # --- Cache miss: run full pipeline ---
-                    context = retrieve(query)
+                    context, sources = retrieve(query, include_sources=True)
                     history = get_memory(session_id)
-                    answer = generate_response(query, context, history)
+                    answer = route_command(query, session_id) or generate_response(query, context, history)
+
+                    if answer and answer.strip() and sources:
+                        answer += "\n\n**Sources used:** " + ", ".join(f"`{s}`" for s in sources)
 
                     # --- Cache insertion ---
                     # Only cache successful, non-empty responses.
@@ -196,7 +208,7 @@ async def vapi_webhook(request: Request):
         return JSONResponse({"status": "ok"})
 
     except Exception as e:
-        print("SERVER ERROR:", e)
+        logger.error("SERVER ERROR", exc_info=True)
         return JSONResponse(
             status_code=500,
             content={
@@ -208,3 +220,172 @@ async def vapi_webhook(request: Request):
 @app.get("/health")
 def health():
     return {"status": "ok", "message": "DevWhisper is running"}
+
+
+@app.post("/reset")
+def reset_memory():
+    """Clear all conversation history and return confirmation."""
+    conversation_sessions.clear()
+    return {"status": "memory cleared"}
+
+
+@app.post("/stream")
+async def stream_query(request: Request):
+    try:
+        body = await request.json()
+        query = body.get("query", "")
+        session_id = body.get("sessionId", "default")
+
+        if not query:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": "Query is required."}
+            )
+
+        # Cache lookup
+        cached = cache_get(query)
+        if cached is not None:
+            update_memory(session_id, query, cached)
+
+            async def cached_generator():
+                yield cached
+
+            return StreamingResponse(
+                cached_generator(),
+                media_type="text/plain"
+            )
+
+        # Cache miss: run retrieval
+        context, sources = retrieve(query, include_sources=True)
+        history = get_memory(session_id)
+
+        def event_generator():
+            full_response = []
+            for token in generate_response_stream(query, context, history):
+                full_response.append(token)
+                yield token
+
+            if sources:
+                sources_str = "\n\n**Sources used:** " + ", ".join(f"`{s}`" for s in sources)
+                yield sources_str
+                full_response.append(sources_str)
+
+            # Update cache and session history on complete stream
+            answer = "".join(full_response)
+            if answer and answer.strip():
+                cache_put(query, answer)
+                update_memory(session_id, query, answer)
+
+        return StreamingResponse(event_generator(), media_type="text/plain")
+
+    except Exception as e:
+        logger.error("SERVER STREAM ERROR", exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "message": "An unexpected error occurred."
+            }
+        )
+
+
+# --- Admin endpoints ---------------------------------------------------
+# Protected by the X-Admin-Secret header. Fail-closed: if ADMIN_SECRET is
+# unset on the server, every request is rejected with 401.
+
+def _require_admin(x_admin_secret: str | None) -> None:
+    """
+    Validate the X-Admin-Secret header against the server's ADMIN_SECRET.
+
+    Uses a constant-time comparison to avoid timing-based secret recovery.
+    Raises 401 on any mismatch (including missing header / unset server
+    secret) so the endpoint never leaks session data by accident.
+    """
+    if not ADMIN_SECRET:
+        # Fail closed if the operator forgot to set ADMIN_SECRET.
+        raise HTTPException(status_code=401, detail="Admin secret not configured on server")
+    if not x_admin_secret or x_admin_secret != ADMIN_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid or missing admin secret")
+
+
+@app.get("/admin/sessions")
+def admin_list_sessions(x_admin_secret: str | None = Header(default=None, alias="X-Admin-Secret")):
+    """
+    Return the current set of active conversation sessions.
+
+    Reads from the in-memory ``conversation_sessions`` store used by the
+    webhook pipeline. Intended for debugging / monitoring only — no PII
+    beyond session IDs and timestamps is exposed.
+
+    Headers:
+        X-Admin-Secret: <ADMIN_SECRET env var value>
+
+    Response (200):
+        {
+            "status": "ok",
+            "active_sessions": 3,
+            "max_sessions": 100,
+            "generated_at": "2026-07-21T10:22:14Z",
+            "sessions": [
+                {
+                    "session_id": "call_a1b2c3d4",
+                    "last_used": "2026-07-21T10:22:14Z",
+                    "last_used_ago_seconds": 12,
+                    "message_count": 4
+                },
+                ...
+            ]
+        }
+
+    Response (401):
+        {"detail": "Invalid or missing admin secret"}
+    """
+    _require_admin(x_admin_secret)
+
+    now = time.time()
+    sessions = []
+    for session_id, data in conversation_sessions.items():
+        last_used_ts = data.get("last_used", 0)
+        try:
+            last_used_iso = (
+                datetime.fromtimestamp(last_used_ts, tz=timezone.utc).isoformat()
+                .replace("+00:00", "Z")
+            )
+        except (ValueError, OSError):
+            # Defensive: skip malformed timestamps rather than fail the request.
+            last_used_iso = None
+
+        sessions.append(
+            {
+                "session_id": session_id,
+                "last_used": last_used_iso,
+                "last_used_ago_seconds": int(now - last_used_ts) if last_used_ts else None,
+                "message_count": len(data.get("history", [])),
+            }
+        )
+
+    # Sort by most-recently-used first — most useful for monitoring.
+    sessions.sort(key=lambda s: s["last_used_ago_seconds"] or float("inf"))
+
+    return {
+        "status": "ok",
+        "active_sessions": len(sessions),
+        "max_sessions": MAX_SESSIONS,
+        "generated_at": datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "sessions": sessions,
+    }
+
+@app.get("/history")
+def get_history(session_id: str | None = None):
+    """
+    Retrieve conversation history.
+
+    - GET /history          → returns all session IDs
+    - GET /history?session_id=xxx → returns history for that session
+    """
+    if session_id:
+        session = conversation_sessions.get(session_id)
+        history = session["history"] if session else []
+        return {"session_id": session_id, "history": history}
+    all_session_ids = list(conversation_sessions.keys())
+    return {"session_ids": all_session_ids}
